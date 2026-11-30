@@ -245,7 +245,35 @@ Allocations par recherche (5 % des lignes) :
 
 ---
 
-## 7. Reproduire les mesures
+## 7. Lancer les tests
+
+Depuis la racine du projet (si `go` n'est pas reconnu : `source ~/.zshrc`).
+
+| Commande | Effet |
+|---|---|
+| `go test ./... -cover` | tous les tests + taux de couverture |
+| `go test ./... -cover -count=1` | idem, en forçant une vraie exécution (sans le cache, qui affiche `(cached)`) |
+| `go test ./database -v -count=1` | détail de chaque test (`--- PASS` / `--- FAIL`) |
+| `go test ./database -run Integration -v -count=1` | uniquement les tests d'intégration |
+| `go test ./database -run TestIndexContract -v -count=1` | uniquement les tests des 3 index |
+| `go test ./database -run TestSelectRange -v -count=1` | uniquement les recherches par intervalle |
+| `go clean -testcache` | vide le cache des tests |
+
+`-run` accepte une expression régulière sur le nom des tests, `-v` affiche le
+détail, `-count=1` désactive le cache.
+
+Mini benchmark pour une démonstration (~20 s) :
+
+```bash
+RAPDB_BENCH_SIZES=1000,10000 go test ./database -run '^$' -bench 'SelectUnique' -benchtime=200ms
+```
+
+Le dossier `results/` contient les résultats du benchmark complet utilisés
+dans ce rapport : ne pas le supprimer (le régénérer prend ~17 min).
+
+---
+
+## 8. Reproduire les mesures
 
 ```bash
 go test ./... -cover        # tests
