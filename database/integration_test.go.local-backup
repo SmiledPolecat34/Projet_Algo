@@ -1,0 +1,304 @@
+package database
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+)
+
+// Ce fichier regroupe les tests d'intégration : contrairement aux tests
+// unitaires des autres fichiers (qui vérifient une fonction isolée), ils
+// font collaborer plusieurs tables, plusieurs index et plusieurs appels
+// publics (CreateTable, InsertRow, CreateIndex, SelectValues) dans des
+// scénarios représentatifs d'une vraie utilisation du moteur.
+
+// buildCatalog construit le schéma artists/labels/albums décrit dans doc.go
+// et y insère n albums répartis sur quelques artistes et labels. Utilisé
+// comme scénario d'intégration réaliste (plusieurs tables liées par des
+// clés étrangères).
+func buildCatalog(t testing.TB, n int) (*Database, []int64) {
+	t.Helper()
+	db := NewDatabase()
+
+	if _, err := db.CreateTable("artists", []Column{
+		{Name: "id", Type: TypeInt, PrimaryKey: true},
+		{Name: "name", Type: TypeString, NotNull: true},
+	}); err != nil {
+		t.Fatalf("création artists : %v", err)
+	}
+	if _, err := db.CreateTable("labels", []Column{
+		{Name: "id", Type: TypeInt, PrimaryKey: true},
+		{Name: "name", Type: TypeString, NotNull: true},
+		{Name: "annee_creation", Type: TypeInt, NotNull: true},
+	}); err != nil {
+		t.Fatalf("création labels : %v", err)
+	}
+	if _, err := db.CreateTable("albums", []Column{
+		{Name: "id", Type: TypeInt, PrimaryKey: true},
+		{Name: "name", Type: TypeString, NotNull: true},
+		{Name: "cover", Type: TypeString},
+		{Name: "artist_id", Type: TypeInt, NotNull: true, References: "artists"},
+		{Name: "annee_sortie", Type: TypeInt, NotNull: true},
+		{Name: "label_id", Type: TypeInt, References: "labels"},
+	}); err != nil {
+		t.Fatalf("création albums : %v", err)
+	}
+
+	const nbArtists, nbLabels = 5, 3
+	artistIDs := make([]int64, nbArtists)
+	for i := 0; i < nbArtists; i++ {
+		id, err := db.InsertRow("artists", map[string]Value{
+			"name": StringValue(fmt.Sprintf("Artiste_%02d", i)),
+		})
+		if err != nil {
+			t.Fatalf("insertion artiste %d : %v", i, err)
+		}
+		artistIDs[i] = id
+	}
+	labelIDs := make([]int64, nbLabels)
+	for i := 0; i < nbLabels; i++ {
+		id, err := db.InsertRow("labels", map[string]Value{
+			"name":           StringValue(fmt.Sprintf("Label_%02d", i)),
+			"annee_creation": IntValue(int64(1990 + i)),
+		})
+		if err != nil {
+			t.Fatalf("insertion label %d : %v", i, err)
+		}
+		labelIDs[i] = id
+	}
+
+	albumIDs := make([]int64, n)
+	for i := 0; i < n; i++ {
+		id, err := db.InsertRow("albums", map[string]Value{
+			"name":         StringValue(fmt.Sprintf("Album_%04d", i)),
+			"artist_id":    IntValue(artistIDs[i%nbArtists]),
+			"annee_sortie": IntValue(int64(2000 + i%25)),
+			"label_id":     IntValue(labelIDs[i%nbLabels]),
+		})
+		if err != nil {
+			t.Fatalf("insertion album %d : %v", i, err)
+		}
+		albumIDs[i] = id
+	}
+	return db, albumIDs
+}
+
+// Scénario complet : plusieurs tables liées par des clés étrangères,
+// insertion en masse, pose d'un index après coup, puis vérification des
+// comptages et de la cohérence des résultats renvoyés.
+func TestIntegration_CatalogWorkflow(t *testing.T) {
+	const n = 500
+	db, albumIDs := buildCatalog(t, n)
+
+	albums, err := db.GetTable("albums")
+	if err != nil {
+		t.Fatalf("GetTable albums : %v", err)
+	}
+	if got := albums.RowCount(); got != n {
+		t.Fatalf("RowCount albums = %d, attendu %d", got, n)
+	}
+	if got := len(albumIDs); got != n {
+		t.Fatalf("%d identifiants renvoyés, attendu %d", got, n)
+	}
+
+	// L'index est posé après l'insertion en masse : il doit être rempli
+	// avec les lignes déjà présentes (voir CreateIndex).
+	if err := albums.CreateIndex("artist_id", NewHashIndex()); err != nil {
+		t.Fatalf("CreateIndex artist_id : %v", err)
+	}
+
+	// Chaque artiste doit retrouver exactement les albums qui lui sont
+	// attribués par buildCatalog (répartition modulo 5).
+	artists, _ := db.GetTable("artists")
+	for artistPos := 0; artistPos < 5; artistPos++ {
+		artistID := int64(artistPos + 1)
+		rows, err := albums.SelectValues("artist_id", IntValue(artistID))
+		if err != nil {
+			t.Fatalf("SelectValues artist_id=%d : %v", artistID, err)
+		}
+		wantCount := n / 5
+		if n%5 > artistPos {
+			wantCount++
+		}
+		if len(rows) != wantCount {
+			t.Errorf("artiste %d : %d albums trouvés, attendu %d", artistID, len(rows), wantCount)
+		}
+	}
+	if _, err := artists.SelectValues("name", StringValue("Artiste_00")); err != nil {
+		t.Fatalf("SelectValues sur artists : %v", err)
+	}
+
+	// Une tentative d'insertion avec une clé étrangère inexistante ne doit
+	// perturber ni les tables référencées, ni les lignes déjà présentes.
+	before := albums.RowCount()
+	_, err = db.InsertRow("albums", map[string]Value{
+		"name":         StringValue("Album fantome"),
+		"artist_id":    IntValue(999),
+		"annee_sortie": IntValue(2024),
+	})
+	if !errors.Is(err, ErrForeignKeyViolation) {
+		t.Fatalf("erreur = %v, attendu ErrForeignKeyViolation", err)
+	}
+	if albums.RowCount() != before {
+		t.Errorf("RowCount a changé après une insertion refusée : %d, attendu %d", albums.RowCount(), before)
+	}
+}
+
+// Les lignes renvoyées par SelectValues doivent rester des copies
+// indépendantes même lorsque la table contient un grand nombre de lignes et
+// qu'un index est en place : une mutation du résultat ne doit jamais fuiter
+// dans la table.
+func TestIntegration_SelectResultsAreIsolatedAtScale(t *testing.T) {
+	db, _ := buildCatalog(t, 1000)
+	albums, _ := db.GetTable("albums")
+	if err := albums.CreateIndex("annee_sortie", NewHashIndex()); err != nil {
+		t.Fatalf("CreateIndex : %v", err)
+	}
+
+	rows, err := albums.SelectValues("annee_sortie", IntValue(2000))
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("SelectValues annee_sortie=2000 : err=%v, %d lignes", err, len(rows))
+	}
+	rows[0][1] = StringValue("MODIFIE")
+
+	rowsAgain, err := albums.SelectValues("annee_sortie", IntValue(2000))
+	if err != nil {
+		t.Fatalf("second SelectValues : %v", err)
+	}
+	for _, r := range rowsAgain {
+		if r[1] == StringValue("MODIFIE") {
+			t.Fatal("la mutation d'une copie a modifié les données internes de la table")
+		}
+	}
+}
+
+// Un index posé avant l'insertion (mis à jour en continu via Add) doit
+// renvoyer exactement les mêmes résultats qu'un index posé après coup (rempli
+// d'un coup par CreateIndex à partir des lignes existantes). C'est cette
+// équivalence qui justifie de comparer les performances des deux stratégies
+// dans les benchmarks sans se soucier de la correction du résultat.
+func TestIntegration_IndexBeforeOrAfterInsertGivesSameResult(t *testing.T) {
+	buildTable := func(t *testing.T, indexFirst bool) *Table {
+		db := NewDatabase()
+		tbl, err := db.CreateTable("items", []Column{
+			{Name: "id", Type: TypeInt, PrimaryKey: true},
+			{Name: "category", Type: TypeString},
+		})
+		if err != nil {
+			t.Fatalf("CreateTable : %v", err)
+		}
+		if indexFirst {
+			if err := tbl.CreateIndex("category", NewHashIndex()); err != nil {
+				t.Fatalf("CreateIndex avant insertion : %v", err)
+			}
+		}
+		for i := 0; i < 300; i++ {
+			cat := fmt.Sprintf("cat_%d", i%7)
+			if _, err := db.InsertRow("items", map[string]Value{"category": StringValue(cat)}); err != nil {
+				t.Fatalf("InsertRow %d : %v", i, err)
+			}
+		}
+		if !indexFirst {
+			if err := tbl.CreateIndex("category", NewHashIndex()); err != nil {
+				t.Fatalf("CreateIndex après insertion : %v", err)
+			}
+		}
+		return tbl
+	}
+
+	tblBefore := buildTable(t, true)
+	tblAfter := buildTable(t, false)
+
+	for i := 0; i < 7; i++ {
+		target := StringValue(fmt.Sprintf("cat_%d", i))
+		gotBefore, err := tblBefore.SelectValues("category", target)
+		if err != nil {
+			t.Fatalf("SelectValues (index posé avant) : %v", err)
+		}
+		gotAfter, err := tblAfter.SelectValues("category", target)
+		if err != nil {
+			t.Fatalf("SelectValues (index posé après) : %v", err)
+		}
+		if len(gotBefore) != len(gotAfter) {
+			t.Fatalf("cat_%d : %d résultats (avant) vs %d (après)", i, len(gotBefore), len(gotAfter))
+		}
+	}
+}
+
+// HashIndex (optimal) et LinkedListIndex (sous-optimal) implémentent le même
+// contrat Index : pour un même jeu de données, ils doivent renvoyer le même
+// ENSEMBLE de lignes, même si l'ordre diffère (HashIndex conserve l'ordre
+// d'insertion, LinkedListIndex l'inverse car il insère en tête de liste).
+// Ce test garantit qu'on compare bien deux implémentations interchangeables
+// du point de vue fonctionnel, seule leur performance diffère.
+func TestIntegration_HashAndLinkedListIndexAreEquivalent(t *testing.T) {
+	db := NewDatabase()
+	tbl, err := db.CreateTable("events", []Column{
+		{Name: "id", Type: TypeInt, PrimaryKey: true},
+		{Name: "kind", Type: TypeString},
+	})
+	if err != nil {
+		t.Fatalf("CreateTable : %v", err)
+	}
+
+	hIdx := NewHashIndex()
+	llIdx := NewLinkedListIndex()
+	if err := tbl.CreateIndex("kind", hIdx); err != nil {
+		t.Fatalf("CreateIndex hash : %v", err)
+	}
+	// Un deuxième index sur la même colonne n'est pas un usage prévu par
+	// CreateIndex (qui en enregistre un seul par colonne) : on alimente donc
+	// llIdx manuellement avec les mêmes appels Add que t.indexes reçoit.
+	for i := 0; i < 200; i++ {
+		kind := StringValue(fmt.Sprintf("kind_%d", i%4))
+		rowID, err := db.InsertRow("events", map[string]Value{"kind": kind})
+		if err != nil {
+			t.Fatalf("InsertRow %d : %v", i, err)
+		}
+		llIdx.Add(kind, int(rowID-1))
+	}
+
+	for i := 0; i < 4; i++ {
+		target := StringValue(fmt.Sprintf("kind_%d", i))
+		hashIDs := hIdx.Lookup(target)
+		llIDs := llIdx.Lookup(target)
+		if len(hashIDs) != len(llIDs) {
+			t.Fatalf("kind_%d : %d positions (hash) vs %d (liste)", i, len(hashIDs), len(llIDs))
+		}
+		hashSet := make(map[int]bool, len(hashIDs))
+		for _, id := range hashIDs {
+			hashSet[id] = true
+		}
+		for _, id := range llIDs {
+			if !hashSet[id] {
+				t.Errorf("kind_%d : position %d présente dans LinkedListIndex mais pas HashIndex", i, id)
+			}
+		}
+	}
+}
+
+// Une colonne sans index doit continuer à répondre correctement (via un
+// balayage séquentiel) même après que d'AUTRES colonnes de la même table ont
+// été indexées : les deux chemins de SelectValues (avec et sans index)
+// doivent coexister sans interférer.
+func TestIntegration_IndexedAndUnindexedColumnsCoexist(t *testing.T) {
+	db, _ := buildCatalog(t, 200)
+	albums, _ := db.GetTable("albums")
+
+	if err := albums.CreateIndex("label_id", NewHashIndex()); err != nil {
+		t.Fatalf("CreateIndex label_id : %v", err)
+	}
+
+	// "annee_sortie" reste sans index : balayage séquentiel attendu.
+	byYear, err := albums.SelectValues("annee_sortie", IntValue(2000))
+	if err != nil {
+		t.Fatalf("SelectValues annee_sortie (sans index) : %v", err)
+	}
+	byLabel, err := albums.SelectValues("label_id", IntValue(1))
+	if err != nil {
+		t.Fatalf("SelectValues label_id (avec index) : %v", err)
+	}
+	if len(byYear) == 0 || len(byLabel) == 0 {
+		t.Fatalf("résultats vides inattendus : annee_sortie=%d, label_id=%d", len(byYear), len(byLabel))
+	}
+}
